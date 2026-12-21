@@ -1,6 +1,9 @@
 import ast
 import base64
+import gzip
+import io
 import json
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -391,3 +394,95 @@ def test_cell25_supports_rclone_remotes_and_local_paths(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Unsupported action"):
         build_cmd("copy", "gdrive_demo:OldFolder")
+
+
+def test_cell11_supports_upload_file_option_in_param() -> None:
+    src = get_cell_source("PUyDrhZ5mi2F")
+    assert 'CONFIG_SOURCE = "Colab Secret" #@param ["Colab Secret", "Upload File", "Google Drive"]' in src
+
+
+def test_cell11_decode_gzip_and_zip_payloads() -> None:
+    ns = load_cell_namespace("PUyDrhZ5mi2F")
+    decode = ns["decode_rclone_conf"]
+    parse_remotes = ns["parse_rclone_remotes"]
+
+    # gzip + Base64
+    gz_bytes = gzip.compress(SAMPLE_CONF.encode("utf-8"))
+    gz_b64 = base64.b64encode(gz_bytes).decode("ascii")
+    assert parse_remotes(decode(gz_b64)) == ["onedrive_demo", "gdrive_demo"]
+    assert parse_remotes(decode(gz_bytes)) == ["onedrive_demo", "gdrive_demo"]
+
+    # zip + Base64 containing rclone.conf
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("notes.txt", "ignore me")
+        zf.writestr("nested/rclone.conf", SAMPLE_CONF)
+    zip_bytes = zip_buf.getvalue()
+    zip_b64 = base64.b64encode(zip_bytes).decode("ascii")
+    assert parse_remotes(decode(zip_b64)) == ["onedrive_demo", "gdrive_demo"]
+    assert parse_remotes(decode(zip_bytes)) == ["onedrive_demo", "gdrive_demo"]
+
+    # zip containing custom .conf name
+    zip_custom_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_custom_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("my-backup.conf", SAMPLE_CONF)
+    assert parse_remotes(decode(zip_custom_buf.getvalue())) == ["onedrive_demo", "gdrive_demo"]
+
+
+def test_cell11_rejects_empty_corrupt_and_non_ini_zips() -> None:
+    ns = load_cell_namespace("PUyDrhZ5mi2F")
+    decode = ns["decode_rclone_conf"]
+
+    # Empty zip
+    empty_buf = io.BytesIO()
+    with zipfile.ZipFile(empty_buf, "w"):
+        pass
+    with pytest.raises(ValueError, match="empty"):
+        decode(empty_buf.getvalue())
+
+    # Corrupt zip (PK header + junk)
+    with pytest.raises(ValueError, match="Invalid ZIP"):
+        decode(b"PK\x03\x04not-a-real-zip")
+
+    # Zip with non-INI content
+    non_ini_buf = io.BytesIO()
+    with zipfile.ZipFile(non_ini_buf, "w") as zf:
+        zf.writestr("rclone.conf", "hello world without sections")
+    with pytest.raises(ValueError, match="Rclone Remote sections"):
+        decode(non_ini_buf.getvalue())
+
+
+def test_cell11_load_config_from_upload_raw_and_zip(tmp_path: Path) -> None:
+    ns = load_cell_namespace("PUyDrhZ5mi2F")
+    load_upload = ns["load_config_from_upload"]
+
+    with pytest.raises(ValueError, match="No file was uploaded"):
+        load_upload({}, target_path=tmp_path / "rclone.conf")
+
+    # Raw rclone.conf upload
+    raw_target = tmp_path / "raw" / "rclone.conf"
+    out_path, remotes = load_upload(
+        {"other.txt": b"ignore", "rclone.conf": SAMPLE_CONF.encode("utf-8")},
+        target_path=raw_target,
+    )
+    assert out_path == raw_target
+    assert raw_target.exists()
+    assert remotes == ["onedrive_demo", "gdrive_demo"]
+
+    # Zip upload
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("rclone.conf", SAMPLE_CONF)
+    zip_target = tmp_path / "zip" / "rclone.conf"
+    out_zip, remotes_zip = load_upload({"backup.zip": zip_buf.getvalue()}, target_path=zip_target)
+    assert out_zip == zip_target
+    assert zip_target.exists()
+    assert remotes_zip == ["onedrive_demo", "gdrive_demo"]
+
+
+def test_no_end_calls_inside_except_valueerror_blocks() -> None:
+    for cid in ("PUyDrhZ5mi2F", "Rgu4rSMi2NMr", "KdX4-pL86jyw", "ba5oxu8T5fwt"):
+        src = get_cell_source(cid)
+        assert "end(str(err))" not in src
+        assert 'end(f"Configuration Error: {err}")' not in src
+        assert 'end(f"Config Secret Error: {err}")' not in src
