@@ -186,6 +186,7 @@ def test_cell23_colab_safe_profile_defaults() -> None:
     assert ns["DRIVE_CHUNK_SIZE"] == "32M"
     assert ns["TPS_LIMIT"] == 10
     assert ns["TPS_BURST"] == 10
+    assert ns["BW_LIMIT"] == "8M"
     assert ns["LOG_LEVEL"] == "ERROR"
     assert ns["STATS_INTERVAL"] == "5s"
     assert ns["LIVE_PROGRESS_BAR"] is True
@@ -741,3 +742,22 @@ def test_quick_pipeline_defaults_and_helpers() -> None:
             "gdrive_demo:Dest",
             conf_types={"onedrive_demo": "onedrive", "gdrive_demo": "drive"},
         )
+
+
+def test_bw_limit_default_disable_and_override() -> None:
+    for cid in ("KdX4-pL86jyw", "quick-pipeline-code"):
+        ns = load_cell_namespace(cid)
+        assert ns["BW_LIMIT"] == "8M"
+        build = ns["build_rclone_command"]
+
+        cmd_default, _, _ = build("copy", "onedrive_demo:A", "gdrive_demo:B")
+        assert "--bwlimit" in cmd_default
+        assert cmd_default[cmd_default.index("--bwlimit") + 1] == "8M"
+
+        for off_val in ("", "off", "OFF", "none", "0"):
+            cmd_off, _, _ = build("copy", "onedrive_demo:A", "gdrive_demo:B", bw_limit=off_val)
+            assert "--bwlimit" not in cmd_off
+
+        cmd_ovr, _, _ = build("copy", "onedrive_demo:A", "gdrive_demo:B", arguments="--bwlimit 12M")
+        assert cmd_ovr.count("--bwlimit") == 1
+        assert cmd_ovr[cmd_ovr.index("--bwlimit") + 1] == "12M"
