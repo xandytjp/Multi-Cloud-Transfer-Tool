@@ -88,7 +88,9 @@ def load_cell_namespace(cell_id: str) -> dict[str, Any]:
 def test_notebook_structure_and_fork_badge() -> None:
     nb = load_notebook()
     assert nb["nbformat"] >= 4
-    assert len(nb["cells"]) == 43
+    assert len(nb["cells"]) == 45
+    assert nb["cells"][1]["metadata"]["id"] == "quick-pipeline-md"
+    assert nb["cells"][2]["metadata"]["id"] == "quick-pipeline-code"
 
     badge = get_cell_source("view-in-github")
     assert "https://colab.research.google.com/github/xandytjp/Multi-Cloud-Transfer-Tool/blob/main/Rclone.ipynb" in badge
@@ -485,7 +487,7 @@ def test_cell11_load_config_from_upload_raw_and_zip(tmp_path: Path) -> None:
 
 
 def test_no_end_calls_inside_except_valueerror_blocks() -> None:
-    for cid in ("PUyDrhZ5mi2F", "Rgu4rSMi2NMr", "KdX4-pL86jyw", "ba5oxu8T5fwt"):
+    for cid in ("quick-pipeline-code", "PUyDrhZ5mi2F", "Rgu4rSMi2NMr", "KdX4-pL86jyw", "ba5oxu8T5fwt"):
         src = get_cell_source(cid)
         assert "end(str(err))" not in src
         assert 'end(f"Configuration Error: {err}")' not in src
@@ -636,3 +638,102 @@ def test_cell23_debug_log_remote_resolution_and_targets(tmp_path: Path) -> None:
     bar = render(None, width=10, status="RUNNING", log_sync="Sync OK 14:05:30")
     assert "\n" not in bar
     assert "Sync OK 14:05:30" in bar
+
+
+def test_cell23_captures_critical_errors_and_validates_remote_typos(tmp_path: Path) -> None:
+    ns = load_cell_namespace("KdX4-pL86jyw")
+    extract = ns["extract_log_delta"]
+    summarize = ns["summarize_dry_run_log"]
+    diagnose = ns["diagnose_exit"]
+    build = ns["build_rclone_command"]
+
+    log_path = tmp_path / "rclone.log"
+    crit_line = '2026/12/21 17:17:29 CRITICAL: Failed to create file system for "bad_remote:Cursos": didn\'t find section in config file ("bad_remote")'
+    log_path.write_text(crit_line + "\n", encoding="utf-8")
+
+    _, stats, errs = extract(log_path, 0)
+    assert stats is None
+    assert len(errs) == 1
+    assert "CRITICAL:" in errs[0]
+
+    summary = summarize(log_path)
+    assert "ERRORS: 1" in summary
+    assert "CRITICAL:" in summary
+
+    verdict = diagnose(1, {}, errs)
+    assert "CRITICAL:" in verdict
+
+    conf_types = {"onedrive_demo": "onedrive", "gdrive_demo": "drive"}
+    with pytest.raises(ValueError, match="unknown Rclone Remote 'onedrv_demo'.*gdrive_demo.*onedrive_demo"):
+        build("copy", "onedrv_demo:Cursos", "gdrive_demo:Dest", conf_types=conf_types)
+
+    with pytest.raises(ValueError, match="unknown Rclone Remote 'gdrv_demo'"):
+        build("copy", "onedrive_demo:Cursos", "gdrv_demo:Dest", conf_types=conf_types)
+
+
+def test_quick_pipeline_defaults_and_helpers() -> None:
+    ns = load_cell_namespace("quick-pipeline-code")
+    assert ns["FORCE_SETUP_RCLONE"] is True
+    assert ns["CONFIG_SOURCE"] == "Colab Secret"
+    assert ns["SECRET_NAME"] == "RCLONE_CONF"
+    assert ns["PRESET_SECRET_NAME"] == "RCLONE_TRANSFER"
+    assert ns["DEBUG_LOG_REMOTE"] == "auto"
+    assert ns["STATS_INTERVAL"] == "5s"
+    assert ns["LIVE_PROGRESS_BAR"] is True
+
+    # Setup commands
+    stable_cmd = ns["build_setup_rclone_command"]("Stable")
+    assert stable_cmd[0] == "bash" and "install.sh" in stable_cmd[2] and "-s beta" not in stable_cmd[2]
+    beta_cmd = ns["build_setup_rclone_command"]("Beta")
+    assert "-s beta" in beta_cmd[2]
+    with pytest.raises(ValueError, match="Unsupported RCLONE_FLAVOR"):
+        ns["build_setup_rclone_command"]("Nightly")
+
+    # Preset parsing
+    parse_preset = ns["parse_transfer_preset"]
+    assert parse_preset('{"source":"onedrive_demo:Cursos","destination":"gdrive_demo:Dest"}') == (
+        "onedrive_demo:Cursos",
+        "gdrive_demo:Dest",
+    )
+    assert parse_preset("onedrive_demo:Cursos\ngdrive_demo:Dest\n") == (
+        "onedrive_demo:Cursos",
+        "gdrive_demo:Dest",
+    )
+    with pytest.raises(ValueError):
+        parse_preset("only-one-line")
+    with pytest.raises(ValueError):
+        parse_preset("{bad json")
+
+    # Endpoint resolution
+    resolve_ep = ns["resolve_pipeline_endpoints"]
+    called = {"count": 0}
+
+    def fake_getter(name: str) -> str:
+        called["count"] += 1
+        assert name == "RCLONE_TRANSFER"
+        return '{"source":"onedrive_demo:Cursos","destination":"gdrive_demo:Dest"}'
+
+    # Form values override preset without calling getter
+    assert resolve_ep("a:1", "b:2", "RCLONE_TRANSFER", fake_getter) == ("a:1", "b:2")
+    assert called["count"] == 0
+
+    # Blank form falls back to preset secret
+    assert resolve_ep("", "", "RCLONE_TRANSFER", fake_getter) == ("onedrive_demo:Cursos", "gdrive_demo:Dest")
+    assert called["count"] == 1
+
+    # Missing both raises actionable ValueError
+    with pytest.raises(ValueError, match="SOURCE and DESTINATION are required"):
+        resolve_ep("", "", "", None)
+
+    # Embedded gzip+Base64 decoder works self-contained
+    gz_b64 = base64.b64encode(gzip.compress(SAMPLE_CONF.encode("utf-8"))).decode("ascii")
+    assert ns["parse_rclone_remotes"](ns["decode_rclone_conf"](gz_b64)) == ["onedrive_demo", "gdrive_demo"]
+
+    # Pre-flight unknown-remote validation inside pipeline cell
+    with pytest.raises(ValueError, match="unknown Rclone Remote"):
+        ns["build_rclone_command"](
+            "copy",
+            "typo_remote:Cursos",
+            "gdrive_demo:Dest",
+            conf_types={"onedrive_demo": "onedrive", "gdrive_demo": "drive"},
+        )
