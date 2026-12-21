@@ -185,9 +185,12 @@ def test_cell23_colab_safe_profile_defaults() -> None:
     assert ns["TPS_LIMIT"] == 10
     assert ns["TPS_BURST"] == 10
     assert ns["LOG_LEVEL"] == "ERROR"
-    assert ns["STATS_INTERVAL"] == "30s"
+    assert ns["STATS_INTERVAL"] == "5s"
+    assert ns["LIVE_PROGRESS_BAR"] is True
     assert ns["STOP_ON_UPLOAD_LIMIT"] is True
     assert ns["LOG_FILE"] == "/content/rclone.log"
+    assert ns["DEBUG_LOG_FILE"] == "/content/rclone_debug.log"
+    assert ns["DEBUG_LOG_REMOTE"] == ""
 
 
 def test_cell23_direct_remote_transfer_and_fuse_auto_conversion() -> None:
@@ -486,3 +489,113 @@ def test_no_end_calls_inside_except_valueerror_blocks() -> None:
         assert "end(str(err))" not in src
         assert 'end(f"Configuration Error: {err}")' not in src
         assert 'end(f"Config Secret Error: {err}")' not in src
+
+
+def test_cell23_stats_log_level_matches_log_level_and_allows_override() -> None:
+    ns = load_cell_namespace("KdX4-pL86jyw")
+    build = ns["build_rclone_command"]
+
+    cmd, _, _ = build("copy", "onedrive_demo:A", "gdrive_demo:B")
+    assert "--stats" in cmd and cmd[cmd.index("--stats") + 1] == "5s"
+    assert "--stats-log-level" in cmd and cmd[cmd.index("--stats-log-level") + 1] == "ERROR"
+
+    cmd_dry, _, _ = build("copy", "onedrive_demo:A", "gdrive_demo:B", dry_run=True)
+    assert "--stats-log-level" in cmd_dry and cmd_dry[cmd_dry.index("--stats-log-level") + 1] == "NOTICE"
+
+    cmd_ovr, _, _ = build("copy", "onedrive_demo:A", "gdrive_demo:B", arguments="--stats-log-level INFO")
+    assert cmd_ovr.count("--stats-log-level") == 1
+    assert cmd_ovr[cmd_ovr.index("--stats-log-level") + 1] == "INFO"
+
+
+def test_cell23_parse_stats_interval_seconds() -> None:
+    ns = load_cell_namespace("KdX4-pL86jyw")
+    parse_sec = ns["parse_stats_interval_seconds"]
+    assert parse_sec("5s") == 5.0
+    assert parse_sec("1m") == 60.0
+    assert parse_sec("500ms") == 1.0  # clamped to >= 1.0
+    assert parse_sec("10m") == 300.0  # clamped to <= 300.0
+    assert parse_sec("invalid", default=5.0) == 5.0
+
+
+def test_cell23_parse_rclone_stats_line_and_render_single_line_bar() -> None:
+    ns = load_cell_namespace("KdX4-pL86jyw")
+    parse_stats = ns["parse_rclone_stats_line"]
+    render = ns["render_single_line_bar"]
+
+    s1 = parse_stats("2026/12/21 12:00:00 ERROR :   12.500 GiB / 25.000 GiB, 50%, 100.5 MiB/s, ETA 2m5s (xfr#12/24)")
+    assert s1 is not None
+    assert s1["percent"] == 50.0
+    assert s1["transferred"] == "12.500 GiB"
+    assert s1["total"] == "25.000 GiB"
+    assert s1["speed"] == "100.5 MiB/s"
+    assert s1["eta"] == "2m5s"
+    assert s1["extra"] == "xfr#12/24"
+
+    s2 = parse_stats("2026/12/21 12:00:05 ERROR :   120 MiB / -, -, 20 MiB/s, ETA -")
+    assert s2 is not None
+    assert s2["percent"] is None
+    assert s2["total"] == "-"
+
+    assert parse_stats("2026/12/21 12:00:06 ERROR : folder/file.mp4: Failed to copy: 429 Too Many Requests") is None
+
+    line = render(s1, width=20, ram_summary="3.2/12.7G (25%)", disk_summary="80.1G free", errors=1, status="RUNNING", updated_at="12:00:00")
+    assert "\n" not in line
+    assert "█" * 10 + "░" * 10 in line
+    assert "50%" in line
+    assert "RAM 3.2/12.7G (25%)" in line
+    assert "Disk 80.1G free" in line
+    assert "Err 1" in line
+
+    scanning = render(None, width=10, status="RUNNING")
+    assert "\n" not in scanning
+    assert "Scanning" in scanning
+
+
+def test_cell23_extract_log_delta_ignores_stats_lines_as_errors(tmp_path: Path) -> None:
+    ns = load_cell_namespace("KdX4-pL86jyw")
+    extract = ns["extract_log_delta"]
+
+    log_path = tmp_path / "rclone.log"
+    log_path.write_text(
+        "2026/12/21 12:00:00 ERROR :   1.000 GiB / 10.000 GiB, 10%, 50.0 MiB/s, ETA 3m0s\n",
+        encoding="utf-8",
+    )
+    offset, stats, errs = extract(log_path, 0)
+    assert stats is not None and stats["percent"] == 10.0
+    assert errs == []
+
+    # Append a real error and a newer stats line
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write("2026/12/21 12:00:05 ERROR : Curso/video.mp4: Failed to copy: 429 Too Many Requests\n")
+        handle.write("2026/12/21 12:00:05 ERROR :   2.000 GiB / 10.000 GiB, 20%, 60.0 MiB/s, ETA 2m10s\n")
+
+    offset2, stats2, errs2 = extract(log_path, offset)
+    assert offset2 > offset
+    assert stats2 is not None and stats2["percent"] == 20.0
+    assert len(errs2) == 1
+    assert "429 Too Many Requests" in errs2[0]
+
+
+def test_cell23_diagnose_exit_and_append_debug_event(tmp_path: Path) -> None:
+    ns = load_cell_namespace("KdX4-pL86jyw")
+    diagnose = ns["diagnose_exit"]
+    append_evt = ns["append_debug_event"]
+
+    assert diagnose(-9, {}, []).startswith("OOM_OR_SIGKILL")
+    assert diagnose(137, {}, []).startswith("OOM_OR_SIGKILL")
+    assert diagnose(1, {"cgroup_oom_kills": 2}, []).startswith("OOM_OR_SIGKILL")
+    assert diagnose(-15, {}, []).startswith("SIGTERM")
+    assert diagnose(1, {"disk_free_gb": 0.4}, []).startswith("DISK_EXHAUSTION")
+    assert diagnose(1, {"disk_free_gb": 50.0}, ["ERROR : 429 Too Many Requests"]).startswith("API_RATE_LIMIT")
+    assert diagnose(1, {"disk_free_gb": 50.0}, ["ERROR : quotaExceeded 750GB"]).startswith("QUOTA_OR_PERMISSION")
+    assert diagnose(0, {}, []).startswith("OK")
+
+    dbg_path = tmp_path / "rclone_debug.log"
+    append_evt(dbg_path, "start", pid=1234, mode="copy")
+    append_evt(dbg_path, "heartbeat", error_count=0)
+    lines = dbg_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    ev0 = json.loads(lines[0])
+    ev1 = json.loads(lines[1])
+    assert ev0["event"] == "start" and ev0["pid"] == 1234
+    assert ev1["event"] == "heartbeat" and ev1["error_count"] == 0
