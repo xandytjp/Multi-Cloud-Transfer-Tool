@@ -681,13 +681,17 @@ def test_quick_pipeline_defaults_and_helpers() -> None:
     assert ns["STATS_INTERVAL"] == "5s"
     assert ns["LIVE_PROGRESS_BAR"] is True
 
-    # Setup commands
+    # Setup commands & exit code semantics (3 = latest version already installed)
     stable_cmd = ns["build_setup_rclone_command"]("Stable")
     assert stable_cmd[0] == "bash" and "install.sh" in stable_cmd[2] and "-s beta" not in stable_cmd[2]
     beta_cmd = ns["build_setup_rclone_command"]("Beta")
     assert "-s beta" in beta_cmd[2]
     with pytest.raises(ValueError, match="Unsupported RCLONE_FLAVOR"):
         ns["build_setup_rclone_command"]("Nightly")
+    assert ns["is_setup_rclone_success"](0) is True
+    assert ns["is_setup_rclone_success"](3) is True
+    assert ns["is_setup_rclone_success"](1) is False
+    assert ns["is_setup_rclone_success"](2) is False
 
     # Preset parsing
     parse_preset = ns["parse_transfer_preset"]
