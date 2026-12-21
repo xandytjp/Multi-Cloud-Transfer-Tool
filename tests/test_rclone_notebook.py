@@ -190,7 +190,8 @@ def test_cell23_colab_safe_profile_defaults() -> None:
     assert ns["STOP_ON_UPLOAD_LIMIT"] is True
     assert ns["LOG_FILE"] == "/content/rclone.log"
     assert ns["DEBUG_LOG_FILE"] == "/content/rclone_debug.log"
-    assert ns["DEBUG_LOG_REMOTE"] == ""
+    assert ns["DEBUG_LOG_REMOTE"] == "auto"
+    assert ns["DEBUG_SYNC_INTERVAL"] == "30s"
 
 
 def test_cell23_direct_remote_transfer_and_fuse_auto_conversion() -> None:
@@ -599,3 +600,39 @@ def test_cell23_diagnose_exit_and_append_debug_event(tmp_path: Path) -> None:
     ev1 = json.loads(lines[1])
     assert ev0["event"] == "start" and ev0["pid"] == 1234
     assert ev1["event"] == "heartbeat" and ev1["error_count"] == 0
+
+
+def test_cell23_debug_log_remote_resolution_and_targets(tmp_path: Path) -> None:
+    ns = load_cell_namespace("KdX4-pL86jyw")
+    extract_remote = ns["extract_remote_name"]
+    resolve_remote = ns["resolve_debug_log_remote"]
+    build_targets = ns["build_debug_log_sync_targets"]
+    render = ns["render_single_line_bar"]
+
+    assert extract_remote("gdrive_demo:03_Resources/Cursos") == "gdrive_demo"
+    assert extract_remote("onedrive_demo:") == "onedrive_demo"
+    assert extract_remote("/content/drive/MyDrive") == ""
+    assert extract_remote(r"C:\Users\demo\file.txt") == ""
+
+    assert resolve_remote("auto", "onedrive_demo:A", "gdrive_demo:B") == "gdrive_demo:_rclone_debug_logs"
+    assert resolve_remote("auto", "onedrive_demo:A", "/tmp/local") == "onedrive_demo:_rclone_debug_logs"
+    assert resolve_remote("auto", "/tmp/src", "/tmp/dst") == ""
+    assert resolve_remote("off", "onedrive_demo:A", "gdrive_demo:B") == ""
+    assert resolve_remote("", "onedrive_demo:A", "gdrive_demo:B") == ""
+    assert resolve_remote("custom_remote:logs/", "onedrive_demo:A", "gdrive_demo:B") == "custom_remote:logs"
+
+    dbg = tmp_path / "rclone_debug.log"
+    targets = build_targets(dbg, "gdrive_demo:_rclone_debug_logs", "20261221_140500")
+    assert targets == [
+        (dbg, "gdrive_demo:_rclone_debug_logs/rclone_debug_latest.jsonl"),
+        (dbg, "gdrive_demo:_rclone_debug_logs/rclone_debug_20261221_140500.jsonl"),
+    ]
+    root_targets = build_targets(dbg, "gdrive_demo:", "20261221_140500")
+    assert root_targets == [
+        (dbg, "gdrive_demo:rclone_debug_latest.jsonl"),
+        (dbg, "gdrive_demo:rclone_debug_20261221_140500.jsonl"),
+    ]
+
+    bar = render(None, width=10, status="RUNNING", log_sync="Sync OK 14:05:30")
+    assert "\n" not in bar
+    assert "Sync OK 14:05:30" in bar
